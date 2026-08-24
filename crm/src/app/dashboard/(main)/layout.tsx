@@ -3,7 +3,7 @@ import { redirect } from "next/navigation";
 import { getCurrentUser, canAccessModule } from "@/lib/auth";
 import { Avatar } from "@/components/ui";
 import { SidebarNav, MobileNav } from "@/components/dashboard/NavLinks";
-import { SearchBox, NotificationBell, LogoutButton } from "@/components/dashboard/TopBar";
+import { SearchBox, NotificationBell, LogoutButton, LiveIstClock } from "@/components/dashboard/TopBar";
 import { CommandBar } from "@/components/dashboard/CommandBar";
 import { getNotifications } from "@/lib/topbar-actions";
 
@@ -12,6 +12,7 @@ const NAV = [
   { href: "/dashboard/enquiries", label: "Enquiries", icon: "M9 12h6M9 8h6M9 16h4M4 21V5a2 2 0 012-2h12a2 2 0 012 2v16l-4-2-4 2-4-2-4 2z" },
   { href: "/dashboard/bookings", label: "Bookings", icon: "M8 7V3m8 4V3M3 11h18M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" },
   { href: "/dashboard/vehicles", label: "Vehicles", icon: "M5 17h14M5 17a2 2 0 104 0M5 17V9l2-4h10l2 4v8M15 17a2 2 0 104 0" },
+  { href: "/dashboard/allocations", label: "Fleet Allocations", icon: "M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4" },
   { href: "/dashboard/payments", label: "Payments", icon: "M3 10h18M7 15h2m4 0h4M5 21h14a2 2 0 002-2V5a2 2 0 00-2-2H5a2 2 0 00-2 2v14a2 2 0 002 2z" },
   { href: "/dashboard/refunds", label: "Refunds", icon: "M3 10h11a5 5 0 010 10H9M3 10l4-4M3 10l4 4" },
   { href: "/dashboard/problem-tickets", label: "Problem tickets", icon: "M12 9v4m0 4h.01M10.29 3.86l-8.18 14.14A1.5 1.5 0 003.5 20h17a1.5 1.5 0 001.39-2l-8.18-14.14a1.5 1.5 0 00-2.62 0z" },
@@ -27,27 +28,45 @@ export default async function DashboardLayout({ children }: { children: React.Re
   const { items: notifications, unread } = await getNotifications();
 
   const isAdmin = user.role === "admin";
-  const navItems = NAV.filter((item) => canAccessModule(user.role, item.href));
+  const navItems = NAV.filter((item) => canAccessModule(user, item.href));
+
+  // Serialize to pure plain objects for React Server Components -> Client Components boundary
+  const plainUser = {
+    id: Number(user.id),
+    name: String(user.name ?? ""),
+    email: String(user.email ?? ""),
+    role: String(user.role ?? "staff"),
+  };
+
+  const plainNotifications = notifications.map((n) => ({
+    id: Number(n.id),
+    title: String(n.title ?? ""),
+    body: n.body ? String(n.body) : null,
+    read: Number(n.read),
+    enquiry_id: n.enquiry_id ? Number(n.enquiry_id) : null,
+    booking_id: n.booking_id ? Number(n.booking_id) : null,
+    created_at: String(n.created_at ?? ""),
+  }));
 
   return (
-    <div className="flex min-h-screen bg-ink-50">
-      {/* Full-height dark frosted-glass sidebar */}
-      <aside className="hidden w-64 shrink-0 flex-col bg-ink-950/95 backdrop-blur-xl lg:flex">
-        <Link href="/dashboard" className="flex items-center gap-2.5 px-5 py-5">
-          <img src="/logo.png" alt="" className="h-12 w-12 shrink-0 object-contain" />
+    <div className="flex h-screen max-h-screen w-full overflow-hidden bg-ink-50">
+      {/* Full-height dark frosted-glass sidebar (Fixed to viewport) */}
+      <aside className="hidden w-64 shrink-0 flex-col h-screen max-h-screen overflow-hidden bg-ink-950/95 backdrop-blur-xl lg:flex border-r border-white/5 select-none z-20">
+        <Link href="/dashboard" className="flex items-center gap-2.5 px-4 py-3.5 shrink-0 border-b border-white/5 hover:bg-white/5 transition">
+          <img src="/logo.png" alt="" className="h-9 w-9 shrink-0 object-contain" />
           <span className="leading-tight">
-            <span className="block font-display text-base font-semibold text-white">Darshh Holiday</span>
-            <span className="block text-[11px] font-bold uppercase tracking-[0.18em] text-ink-500">CRM</span>
+            <span className="block font-display text-sm font-semibold text-white">Darshh Holiday</span>
+            <span className="block text-[9px] font-bold uppercase tracking-[0.18em] text-ink-400">CRM Portal</span>
           </span>
         </Link>
-        <div className="flex-1 overflow-y-auto">
+        <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden py-1 scrollbar-thin">
           <SidebarNav items={navItems} />
         </div>
-        <div className="flex items-center gap-3 border-t border-white/10 px-4 py-4">
+        <div className="shrink-0 flex items-center gap-2.5 border-t border-white/10 px-3.5 py-3 bg-ink-950">
           <Avatar name={user.name} size="sm" />
           <div className="min-w-0 flex-1 leading-tight">
-            <p className="truncate text-sm font-semibold text-white">{user.name}</p>
-            <span className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${isAdmin ? "bg-amber-500/20 text-amber-300" : "bg-blue-500/20 text-blue-300"}`}>
+            <p className="truncate text-xs font-semibold text-white">{user.name}</p>
+            <span className={`inline-block rounded px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide ${isAdmin ? "bg-amber-500/20 text-amber-300" : "bg-blue-500/20 text-blue-300"}`}>
               {isAdmin ? "Admin" : "Staff"}
             </span>
           </div>
@@ -55,19 +74,25 @@ export default async function DashboardLayout({ children }: { children: React.Re
         </div>
       </aside>
 
-      <div className="min-w-0 flex-1">
-        <div className="sticky top-0 z-30 flex items-center justify-between gap-4 border-b border-white/50 bg-white/70 px-4 py-3 backdrop-blur-xl sm:px-6">
-          <MobileNav items={navItems} />
+      {/* Main content column with independent scroll */}
+      <div className="flex-1 flex flex-col h-screen max-h-screen min-w-0 overflow-hidden">
+        <header className="shrink-0 sticky top-0 z-30 flex items-center justify-between gap-4 border-b border-ink-100/80 bg-white/80 px-4 py-2.5 backdrop-blur-xl sm:px-6">
+          <MobileNav items={navItems} user={plainUser} />
           <div className="hidden flex-1 lg:flex items-center gap-3">
             <SearchBox />
             <CommandBar />
           </div>
-          <div className="flex items-center gap-3">
-            <NotificationBell initialItems={notifications} initialUnread={unread} />
-            <LogoutButton />
+          <div className="flex items-center gap-2 sm:gap-3">
+            <LiveIstClock />
+            <NotificationBell initialItems={plainNotifications} initialUnread={unread} />
+            <div className="hidden sm:block">
+              <LogoutButton />
+            </div>
           </div>
-        </div>
-        <div className="p-4 sm:p-6">{children}</div>
+        </header>
+        <main className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-3 sm:p-6 scroll-smooth">
+          {children}
+        </main>
       </div>
     </div>
   );

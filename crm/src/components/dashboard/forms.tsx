@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useTransition } from "react";
+import { useState, useEffect, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import {
   createManualEnquiry, changeEnquiryStage, assignEnquiry, addEnquiryNote,
@@ -8,6 +8,8 @@ import {
   recordInspection, addDamageReport, addPayment, markPaymentPaid,
   decideRefund, completeRefund, updateProblemTicket,
 } from "@/lib/actions";
+import { compressImageFile } from "@/lib/image-compression";
+import { VehicleCameraScanner, type CapturedPhoto } from "./VehicleCameraScanner";
 
 function useAction() {
   const router = useRouter();
@@ -185,37 +187,84 @@ export function InspectionForm({ bookingId, kind }: { bookingId: number; kind: "
   const [odometer, setOdometer] = useState("");
   const [fuelLevel, setFuelLevel] = useState("Full");
   const [notes, setNotes] = useState("");
-  const [photos, setPhotos] = useState<Record<string, string>>({});
-  const [uploading, setUploading] = useState<string | null>(null);
+  const [capturedPhotos, setCapturedPhotos] = useState<Record<string, CapturedPhoto>>({});
+  const [geo, setGeo] = useState<{ lat: number; lng: number; accuracyM: number } | null>(null);
+  const [geoStatus, setGeoStatus] = useState<"idle" | "locating" | "ok" | "denied" | "unavailable">("idle");
 
-  async function upload(side: string, file: File) {
-    setUploading(side);
-    const fd = new FormData();
-    fd.append("file", file);
-    const res = await fetch("/api/upload", { method: "POST", body: fd }).then((r) => r.json()).catch(() => null);
-    setUploading(null);
-    if (res?.path) setPhotos((p) => ({ ...p, [side]: res.path }));
-  }
+  // Best-effort location stamp for the inspection. Never blocks the form: a denied
+  // or unavailable reading just leaves geo null and the inspection proceeds exactly
+  // as it did before this feature existed.
+  useEffect(() => {
+    if (!("geolocation" in navigator)) {
+      setGeoStatus("unavailable");
+      return;
+    }
+    setGeoStatus("locating");
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setGeo({ lat: pos.coords.latitude, lng: pos.coords.longitude, accuracyM: pos.coords.accuracy });
+        setGeoStatus("ok");
+      },
+      () => setGeoStatus("denied"),
+      { enableHighAccuracy: true, timeout: 10_000, maximumAge: 60_000 }
+    );
+  }, []);
+
+  const handlePhotoCaptured = (photo: CapturedPhoto) => {
+    setCapturedPhotos((prev) => ({ ...prev, [photo.side]: photo }));
+  };
+
+  const handleRemovePhoto = (side: string) => {
+    setCapturedPhotos((prev) => {
+      const next = { ...prev };
+      delete next[side];
+      return next;
+    });
+  };
 
   function submit(e: React.FormEvent) {
     e.preventDefault();
+    const mandatoryKeys = ["front", "rear", "left", "right", "odometer"];
+    const missingKeys = mandatoryKeys.filter((k) => !capturedPhotos[k]?.url);
+
+    if (missingKeys.length > 0) {
+      if (!confirm(`Missing scans for: ${missingKeys.join(", ").toUpperCase()}. Are you sure you want to proceed without all vehicle inspection photos & odometer reading?`)) {
+        return;
+      }
+    }
+
     run(async () => {
+      const photoPayload = Object.values(capturedPhotos).map((p) => ({
+        side: p.side,
+        url: p.url,
+        notes: p.notes,
+      }));
+
       const res = await recordInspection({
-        bookingId, kind,
+        bookingId,
+        kind,
         odometer: odometer ? Number(odometer) : undefined,
-        fuelLevel, notes: notes || undefined,
-        photos: Object.entries(photos).map(([side, url]) => ({ side, url })),
+        fuelLevel,
+        notes: notes || undefined,
+        photos: photoPayload,
+        geo,
       });
       return res;
     });
   }
 
   return (
-    <form onSubmit={submit} className="space-y-3">
+    <form onSubmit={submit} className="space-y-4">
+      <p className="text-xs text-ink-400">
+        {geoStatus === "locating" && "Locating…"}
+        {geoStatus === "ok" && geo && `Location captured (±${Math.round(geo.accuracyM)}m)`}
+        {geoStatus === "denied" && "Location permission denied — inspection will proceed without it."}
+        {geoStatus === "unavailable" && "Location not available on this device — inspection will proceed without it."}
+      </p>
       <div className="grid gap-3 sm:grid-cols-2">
         <div>
           <label className="label">Odometer reading (km)</label>
-          <input className="input" type="number" min={0} value={odometer} onChange={(e) => setOdometer(e.target.value)} />
+          <input className="input" type="number" min={0} value={odometer} onChange={(e) => setOdometer(e.target.value)} placeholder="e.g. 24500" />
         </div>
         <div>
           <label className="label">Fuel level</label>
@@ -224,24 +273,24 @@ export function InspectionForm({ bookingId, kind }: { bookingId: number; kind: "
           </select>
         </div>
       </div>
+
       <div>
-        <label className="label">Notes</label>
-        <textarea className="input min-h-14" value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Existing scratches, condition remarks…" />
+        <label className="label">Inspection notes</label>
+        <textarea className="input min-h-14" value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Existing scratches, clean interior, tire condition, etc." />
       </div>
-      <div>
-        <p className="label mb-2">Four-side + odometer + fuel photos</p>
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-          {PHOTO_SIDES.map((side) => (
-            <label key={side} className="flex cursor-pointer flex-col items-center justify-center gap-1 rounded-xl border border-dashed border-ink-200 bg-ink-50 p-3 text-center text-xs capitalize text-ink-500 hover:border-brand-500">
-              {photos[side] ? <span className="font-semibold text-emerald-700">✓ {side}</span> : <span>{uploading === side ? "Uploading…" : side}</span>}
-              <input type="file" accept="image/*" className="hidden" onChange={(e) => e.target.files?.[0] && upload(side, e.target.files[0])} />
-            </label>
-          ))}
-        </div>
+
+      {/* Live Camera Scanner & Geotagged Photo Capture */}
+      <div className="rounded-xl border border-ink-200 bg-white p-3 shadow-sm">
+        <VehicleCameraScanner
+          capturedPhotos={capturedPhotos}
+          onPhotoCaptured={handlePhotoCaptured}
+          onRemovePhoto={handleRemovePhoto}
+        />
       </div>
+
       {error && <p className="field-error">{error}</p>}
-      <button type="submit" disabled={pending} className="btn-primary px-4 py-2 text-xs">
-        {pending ? "Saving…" : kind === "handover" ? "Record handover" : "Record return & calculate charges"}
+      <button type="submit" disabled={pending} className="btn-primary w-full py-2.5 text-xs font-semibold shadow">
+        {pending ? "Saving Inspection Record..." : kind === "handover" ? "✓ Record Handover Inspection" : "✓ Record Return Inspection & Calculate Charges"}
       </button>
     </form>
   );

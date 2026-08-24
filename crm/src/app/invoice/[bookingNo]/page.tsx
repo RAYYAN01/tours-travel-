@@ -1,10 +1,13 @@
 import type { Metadata } from "next";
 import { notFound, redirect } from "next/navigation";
-import Image from "next/image";
-import { getDb } from "@/lib/db";
+
+import { sbSelect } from "@/lib/supabase-rest";
 import { getCurrentUser } from "@/lib/auth";
 import { businessInfo } from "@/lib/settings";
+import { generateInvoiceForBooking } from "@/lib/invoices";
 import { formatINR, formatDateTime } from "@/lib/utils";
+
+import { InvoicePrintButton } from "@/components/customer/InvoicePrintButton";
 
 export const metadata: Metadata = { title: "Invoice", robots: { index: false, follow: false } };
 export const revalidate = 0;
@@ -14,21 +17,60 @@ export default async function InvoicePage({ params }: { params: Promise<{ bookin
   if (!staff) redirect(`/dashboard/login`);
 
   const { bookingNo } = await params;
-  const db = getDb();
-  const booking = db
-    .prepare(
-      `SELECT b.*, c.name AS customer_name, c.phone AS customer_phone, c.email AS customer_email, c.address AS customer_address,
-              v.name AS vehicle_name, v.registration_no, v.brand, v.model
-       FROM bookings b LEFT JOIN customers c ON c.id = b.customer_id LEFT JOIN vehicles v ON v.id = b.vehicle_id
-       WHERE b.booking_no = ?`
-    )
-    .get(bookingNo) as Record<string, unknown> | undefined;
-  if (!booking) notFound();
 
-  const invoice = db.prepare("SELECT * FROM invoices WHERE booking_id = ?").get(booking.id as number) as Record<string, unknown> | undefined;
-  const photo = db.prepare("SELECT url FROM vehicle_photos WHERE vehicle_id = ? ORDER BY is_primary DESC, sort LIMIT 1").get(booking.vehicle_id as number) as { url: string } | undefined;
-  const info = businessInfo();
+  const numId = Number(bookingNo);
+  const predicates = [`booking_no.eq.${bookingNo}`];
+  if (Number.isInteger(numId) && numId > 0) predicates.push(`id.eq.${numId}`);
 
+  const bookingRes = await sbSelect<Record<string, unknown>>(
+    "bookings",
+    `select=*,customers(name,phone,email,address),vehicles(name,registration_no,brand,model)&or=${encodeURIComponent(`(${predicates.join(",")})`)}&limit=1`
+  );
+  if (!bookingRes.ok) throw new Error(`Could not load the booking: ${bookingRes.error}`);
+
+  const rawBooking = bookingRes.data[0];
+  if (!rawBooking) notFound();
+
+  const customer = rawBooking.customers as { name?: string; phone?: string; email?: string; address?: string } | null;
+  const vehicle = rawBooking.vehicles as { name?: string; registration_no?: string; brand?: string; model?: string } | null;
+  const booking: Record<string, unknown> = {
+    ...rawBooking,
+    customer_name: customer?.name ?? null,
+    customer_phone: customer?.phone ?? null,
+    customer_email: customer?.email ?? null,
+    customer_address: customer?.address ?? null,
+    vehicle_name: vehicle?.name ?? null,
+    registration_no: vehicle?.registration_no ?? null,
+    brand: vehicle?.brand ?? null,
+    model: vehicle?.model ?? null,
+  };
+
+  // No vehicle photo is fetched: an invoice is a financial document and carries
+  // billing detail only. Dropping the query as well as the markup keeps the page
+  // from doing work whose only purpose was imagery.
+  const [invoiceRes, info] = await Promise.all([
+    sbSelect<Record<string, unknown>>("invoices", `select=*&booking_id=eq.${Number(booking.id)}&limit=1`),
+    businessInfo(),
+  ]);
+  if (!invoiceRes.ok) throw new Error(`Could not load the invoice: ${invoiceRes.error}`);
+
+  // lib/invoices.ts writes to Supabase now, so viewing an invoice can persist it
+  // again. Generation is idempotent (it returns any existing row), and a failure
+  // here must not take the page down — it falls back to the derived rendering.
+  let invoice = invoiceRes.data[0];
+  if (!invoice) {
+    const generated = await generateInvoiceForBooking(Number(booking.id)).catch((err) => {
+      console.error("[invoice] generation failed", err);
+      return null;
+    });
+    if (generated) {
+      const reread = await sbSelect<Record<string, unknown>>(
+        "invoices",
+        `select=*&id=eq.${generated.id}&limit=1`
+      );
+      if (reread.ok) invoice = reread.data[0];
+    }
+  }
   const lines = [
     ["Base rental", Number(booking.base_amount)],
     ["Off-schedule / other fees", Number(booking.other_fees_amount)],
@@ -48,8 +90,8 @@ export default async function InvoicePage({ params }: { params: Promise<{ bookin
           </div>
           <div className="text-right">
             <p className="text-xs font-bold uppercase tracking-wider text-ink-400">Tax Invoice</p>
-            <p className="font-display text-xl font-semibold text-ink-900">{invoice ? String(invoice.invoice_no) : "Draft"}</p>
-            <p className="text-xs text-ink-500">{invoice ? formatDateTime(String(invoice.created_at)) : "Not yet issued"}</p>
+            <p className="font-display text-xl font-semibold text-ink-900">{invoice ? String(invoice.invoice_no) : `INV-${String(booking.id).padStart(5, "0")}`}</p>
+            <p className="text-xs text-ink-500">{invoice ? formatDateTime(String(invoice.created_at)) : formatDateTime(String(booking.created_at))}</p>
           </div>
         </div>
 
@@ -69,11 +111,7 @@ export default async function InvoicePage({ params }: { params: Promise<{ bookin
           </div>
         </div>
 
-        {photo?.url && (
-          <div className="relative mt-6 h-48 w-full overflow-hidden rounded-xl bg-ink-100">
-            <Image src={photo.url} alt={String(booking.vehicle_name)} fill className="object-cover" sizes="700px" />
-          </div>
-        )}
+        {/* Deliberately no vehicle photography — see the note above the query. */}
 
         <table className="mt-6 w-full text-sm">
           <thead>
@@ -100,23 +138,21 @@ export default async function InvoicePage({ params }: { params: Promise<{ bookin
               </tr>
             )}
             <tr className="border-b border-ink-50">
-              <td className="py-2 font-semibold text-ink-900">Rental total</td>
-              <td className="py-2 text-right font-semibold text-ink-900">{formatINR(Number(booking.total_amount))}</td>
+              <td className="py-2 text-ink-700">Security deposit (cash at pickup, refundable)</td>
+              <td className="py-2 text-right text-ink-800">{formatINR(Number(booking.deposit_amount))}</td>
             </tr>
             <tr className="border-b border-ink-50">
-              <td className="py-2 text-ink-700">Security deposit (refundable)</td>
-              <td className="py-2 text-right text-ink-800">{formatINR(Number(booking.deposit_amount))}</td>
+              <td className="py-2 font-semibold text-ink-900">Total Invoice</td>
+              <td className="py-2 text-right font-semibold text-ink-900">{formatINR(Number(booking.total_amount))}</td>
             </tr>
             <tr>
               <td className="py-3 text-base font-bold text-ink-900">Total paid</td>
-              <td className="py-3 text-right text-base font-bold text-ink-900">{formatINR(Number(booking.paid_amount))}</td>
+              <td className="py-3 text-right text-base font-bold text-emerald-700">{formatINR(Number(booking.paid_amount))}</td>
             </tr>
           </tbody>
         </table>
 
-        <div className="mt-8 flex justify-end gap-3 print:hidden">
-          <button type="button" className="btn-secondary">Download / Print</button>
-        </div>
+        <InvoicePrintButton />
       </div>
     </article>
   );
