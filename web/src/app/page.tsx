@@ -9,7 +9,8 @@ import { Marquee } from "@/components/ui/Marquee";
 import { OurStories } from "@/components/OurStories";
 
 const HERO_IMG = "/hero-poster.jpg";
-const HERO_VIDEO = "/hero-background.mp4";
+const HERO_VIDEO = process.env.NEXT_PUBLIC_BLOB_HERO_VIDEO || null;
+
 
 const SPEC_ICONS: Record<string, string> = {
   transmission: "M4 12h4l2-4 4 8 2-4h4",
@@ -63,21 +64,23 @@ export default async function HomePage() {
           prefers-reduced-motion set. */}
       <section className="relative flex min-h-screen flex-col justify-between overflow-hidden bg-ink-950 -mt-20 sm:-mt-24 pt-20 sm:pt-24 text-white">
         <Image src={HERO_IMG} alt="" aria-hidden fill priority className="object-cover" sizes="100vw" />
-        <video
-          className="hero-video absolute inset-0 h-full w-full object-cover brightness-125 contrast-105"
-          autoPlay
-          muted
-          loop
-          playsInline
-          disablePictureInPicture
-          disableRemotePlayback
-          preload="auto"
-          poster={HERO_IMG}
-          aria-hidden
-          tabIndex={-1}
-        >
-          <source src={HERO_VIDEO} type="video/mp4" />
-        </video>
+        {HERO_VIDEO && (
+          <video
+            className="hero-video absolute inset-0 h-full w-full object-cover brightness-125 contrast-105"
+            autoPlay
+            muted
+            loop
+            playsInline
+            disablePictureInPicture
+            disableRemotePlayback
+            preload="auto"
+            poster={HERO_IMG}
+            aria-hidden
+            tabIndex={-1}
+          >
+            <source src={HERO_VIDEO} type="video/mp4" />
+          </video>
+        )}
         <div className="absolute inset-0 bg-gradient-to-t from-ink-950 via-ink-950/40 to-ink-950/25" aria-hidden />
 
         <div className="container-x relative z-10 flex flex-1 flex-col justify-center items-center text-center py-12 sm:py-16">
@@ -97,7 +100,7 @@ export default async function HomePage() {
               for Every Journey
             </h1>
             <p className="mt-5 max-w-xl mx-auto text-base leading-relaxed text-white/90 sm:text-lg sm:leading-relaxed">
-              Bikes, scooters and cars for the Hassan–Sakleshpura–Chikmagalur stretch — one price list,
+              Self-drive bike, scooter and car rental for the Hassan–Sakleshpura–Chikmagalur stretch — one price list,
               no haggling at the counter, and a vehicle that's actually been checked before you get the keys.
             </p>
             <div className="mt-8 flex flex-col items-center justify-center gap-3 sm:flex-row sm:-translate-x-5">
@@ -158,12 +161,12 @@ export default async function HomePage() {
         </Reveal>
         <div className="mt-10 grid gap-5 sm:grid-cols-2 lg:grid-cols-4" id="categories-heading">
           {categories.map((cat, i) => (
-            <Reveal key={cat.id} delay={i * 80}>
+            <Reveal key={cat.id} delay={i * 80} className="h-full">
               <Link
                 href={`/vehicles?kind=${cat.kind}`}
-                className="group card block overflow-hidden transition-all duration-300 hover:-translate-y-1.5 hover:shadow-lift"
+                className="group card flex h-full flex-col overflow-hidden transition-all duration-300 hover:-translate-y-1.5 hover:shadow-lift"
               >
-                <div className="relative h-40 overflow-hidden">
+                <div className="relative h-40 shrink-0 overflow-hidden">
                   <Image
                     src={cat.image ?? HERO_IMG}
                     alt={cat.name}
@@ -178,7 +181,7 @@ export default async function HomePage() {
                   </span>
                   <h3 className="absolute bottom-4 left-5 font-display text-lg font-semibold text-white">{cat.name}</h3>
                 </div>
-                <div className="p-5">
+                <div className="flex flex-1 flex-col justify-between p-5">
                   <p className="text-sm leading-relaxed text-ink-600">{cat.short_desc}</p>
                   <p className="mt-4 flex items-center gap-1.5 text-sm font-semibold text-brand-600 transition group-hover:gap-2.5">
                     View {cat.name.toLowerCase()}
@@ -204,21 +207,42 @@ export default async function HomePage() {
             </Link>
           </Reveal>
           <div className="mt-10 grid gap-5 md:grid-cols-2 lg:grid-cols-3">
-            {vehicles.slice(0, 6).map((v, i) => (
+            {vehicles.slice(0, 6).map((v, i) => {
+              // Same server-computed availability the listing page uses. Nothing is
+              // recalculated here.
+              const isOutOfStock =
+                (v.available_units ?? v.total_units ?? 0) <= 0 ||
+                (v.status ? v.status !== "available" : false);
+              return (
               <Reveal key={v.id} delay={i * 70}>
-                <Link href={`/vehicles/${v.slug}`} className="group relative flex h-full flex-col overflow-hidden rounded-2xl border border-white/10 bg-white/[0.04] p-6 shadow-soft transition hover:-translate-y-1 hover:border-brand-400/50 hover:bg-white/[0.08]">
+                <Link
+                  href={`/vehicles/${v.slug}`}
+                  aria-label={isOutOfStock ? `${v.name} — currently unavailable` : v.name}
+                  className={`group relative flex h-full flex-col overflow-hidden rounded-2xl border border-white/10 bg-white/[0.04] p-6 shadow-soft transition ${
+                    isOutOfStock
+                      ? "opacity-60 saturate-0"
+                      : "hover:-translate-y-1 hover:border-brand-400/50 hover:bg-white/[0.08]"
+                  }`}
+                >
                   <span className="absolute right-5 top-5 font-display text-4xl font-black text-white/5">{String(i + 1).padStart(2, "0")}</span>
                   {v.primary_photo && (
                     <div className="relative -mx-6 -mt-6 mb-5 h-36 overflow-hidden bg-white/95">
-                      <Image src={v.primary_photo} alt={v.name} fill loading="lazy" className="object-contain p-4 transition-transform duration-500 group-hover:scale-105" sizes="(max-width: 768px) 100vw, 33vw" />
-                      <span className={`absolute left-3 top-3 z-10 inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-bold shadow-md ${(v.available_units ?? v.total_units) <= 1 ? "bg-amber-500 text-ink-950" : "bg-ink-950/90 text-brand-300 backdrop-blur-sm"}`}>
+                      <Image src={v.primary_photo} alt={`${v.name} self-drive rental in Hassan & Sakleshpura`} fill loading="lazy" className={`object-contain p-4 transition-transform duration-500 ${isOutOfStock ? "" : "group-hover:scale-105"}`} sizes="(max-width: 768px) 100vw, 33vw" />
+                      {/* "Pending Approval" was shown at zero stock — that is a CRM
+                          workflow term, not something a customer can act on. */}
+                      <span className={`absolute left-3 top-3 z-10 inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-bold shadow-md ${isOutOfStock ? "bg-ink-700 text-white" : (v.available_units ?? v.total_units) <= 1 ? "bg-amber-500 text-ink-950" : "bg-ink-950/90 text-brand-300 backdrop-blur-sm"}`}>
                         <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" className="shrink-0" aria-hidden><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z" /></svg>
-                        {(v.available_units ?? v.total_units ?? 1) > 0 ? `${v.available_units ?? v.total_units} Left` : "Pending Approval"}
+                        {isOutOfStock ? "Out of Stock" : `${v.available_units ?? v.total_units} Left`}
                       </span>
                     </div>
                   )}
                   <p className="text-xs font-bold uppercase tracking-wider text-brand-400/90">{v.category_name}</p>
                   <h3 className="mt-2 font-display text-xl font-semibold">{v.name}</h3>
+                  <div className="mt-1 flex items-center gap-1.5 flex-wrap">
+                    <span className="inline-flex items-center gap-1 font-semibold text-brand-300 bg-white/10 rounded px-2 py-0.5 text-[10px]">
+                      🏢 Hassan &amp; Sakleshpura Branches
+                    </span>
+                  </div>
                   <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1.5 text-xs text-ink-300/80">
                     <span className="flex items-center gap-1.5"><SpecIcon d={SPEC_ICONS.transmission} />{v.transmission}</span>
                     <span className="flex items-center gap-1.5"><SpecIcon d={SPEC_ICONS.fuel} />{v.fuel_type}</span>
@@ -230,13 +254,20 @@ export default async function HomePage() {
                       <span className="font-display text-xl font-semibold text-brand-400">{formatINR(v.rate_24h)}</span>
                       <span className="text-xs">/24h</span>
                     </p>
-                    <span className="inline-flex items-center justify-center gap-2 rounded-full bg-brand-500 px-5 py-2.5 text-sm font-bold text-ink-950 transition group-hover:bg-brand-400 group-hover:gap-3">
-                      View & book
-                    </span>
+                    {isOutOfStock ? (
+                      <span className="inline-flex items-center justify-center rounded-full bg-white/10 px-5 py-2.5 text-sm font-bold text-ink-300">
+                        Out of Stock
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center justify-center gap-2 rounded-full bg-brand-500 px-5 py-2.5 text-sm font-bold text-ink-950 transition group-hover:bg-brand-400 group-hover:gap-3">
+                        View &amp; book
+                      </span>
+                    )}
                   </div>
                 </Link>
               </Reveal>
-            ))}
+              );
+            })}
           </div>
         </div>
       </section>

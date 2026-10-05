@@ -1,4 +1,4 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { Archivo_Black, Jost } from "next/font/google";
 import "./globals.css";
 
@@ -18,6 +18,14 @@ const sans = Jost({
   display: "swap",
 });
 
+export const dynamic = "force-dynamic";
+
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  maximumScale: 1,
+};
+
 export const metadata: Metadata = {
   title: { default: "Darshh Holiday — CRM", template: "%s | Darshh Holiday CRM" },
   robots: { index: false, follow: false },
@@ -25,7 +33,12 @@ export const metadata: Metadata = {
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en" className={`${display.variable} ${sans.variable}`}>
+    // suppressHydrationWarning only on this element: browser extensions (screen/session
+    // recorders, password managers, etc.) inject attributes like data-scribe-recorder-ready
+    // onto <html> before React hydrates. React has no control over that DOM mutation, so
+    // without this it throws "hydration mismatch" for an attribute the app never rendered
+    // in the first place. It does not hide real hydration bugs anywhere else in the tree.
+    <html lang="en" className={`${display.variable} ${sans.variable}`} suppressHydrationWarning>
       <body className="min-h-screen bg-ink-50">{children}</body>
     </html>
   );

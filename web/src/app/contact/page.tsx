@@ -1,13 +1,24 @@
 import type { Metadata } from "next";
 import { businessInfo } from "@/lib/settings";
 import { ContactForm } from "@/components/ContactForm";
+import { breadcrumbJsonLd, jsonLdGraph } from "@/lib/seo";
 
 export const metadata: Metadata = {
   title: "Contact Us",
   description: "Reach Darshan Tour and Travels — phone, WhatsApp, email or the contact form. We reply within one business day.",
+  alternates: { canonical: "/contact" },
+  openGraph: {
+    title: "Contact Us | Darshh Holiday",
+    description: "Reach Darshan Tour and Travels — phone, WhatsApp, email or the contact form. We reply within one business day.",
+    type: "website",
+    images: [{ url: "/logo.jpeg", width: 792, height: 685, alt: "Darshh Holiday contact" }],
+  },
 };
 
-const HERO_VIDEO = "/Sequence 01_1.mp4";
+const HERO_VIDEO =
+  process.env.NEXT_PUBLIC_BLOB_CONTACT_VIDEO ||
+  "https://obbnjsertzjfu0v6.public.blob.vercel-storage.com/videos/Sequence%2001_1.mp4";
+
 
 const ICONS: Record<string, React.ReactNode> = {
   Phone: (
@@ -38,6 +49,12 @@ export default async function ContactPage() {
   ];
   return (
     <>
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{
+          __html: JSON.stringify(jsonLdGraph(breadcrumbJsonLd([{ name: "Contact", path: "/contact" }]))),
+        }}
+      />
       <section className="relative flex min-h-screen flex-col justify-center overflow-hidden bg-ink-950 -mt-20 sm:-mt-24 pt-20 sm:pt-24 text-white">
         <video
           className="hero-video absolute inset-0 h-full w-full object-cover brightness-125 contrast-105 opacity-95"

@@ -1,6 +1,7 @@
-import { getDb } from "./db";
+import { sbSelect, num } from "./supabase-rest";
 import { getSetting } from "./settings";
 import type { Vehicle } from "./data";
+import { computeRentalDays, isWeekendIst, istDateKey, parseIstInstant, toCanonicalIstIso } from "./rental-clock";
 
 export type PricingRuleRow = {
   id: number;
@@ -22,6 +23,7 @@ export type PricingRuleRow = {
 
 export type Quote = {
   days: number;
+  weekendDaysCount?: number;
   dayBreakdown: Array<{ date: string; dayType: "weekday" | "weekend"; rate: number }>;
   baseAmount: number;
   offSchedulePickupFee: number;
@@ -37,65 +39,174 @@ export type Quote = {
   weekendMinDays: number;
   belowWeekendMinimum: boolean;
   appliedRuleName: string | null;
+  /** Pickup was before 08:00 — the early-pickup surcharge applies. */
+  earlyPickup: boolean;
+  /** Drop was after 08:00 — one extra full day is already included in `days`. */
+  lateDrop: boolean;
+  /**
+   * Total rental fare (base rental + surcharges/timing fee + GST + gateway fee).
+   * Matches payableNow. The refundable security deposit is kept separate in `depositAmount`.
+   */
   totalAmount: number;
+  /**
+   * What the customer actually pays online: rental + surcharge + GST + gateway fee.
+   * The refundable security deposit is separate and collected in cash at pickup.
+   */
   payableNow: number;
+  /** Cash deposit collected at pickup (₹1000 two-wheelers, ₹2000 cars/tempo). Not charged online. */
+  depositPayableAtPickup: number;
 };
 
-function isWeekend(date: Date): boolean {
-  const day = date.getDay();
-  return day === 0 || day === 6; // Sunday=0, Saturday=6
+/** Saturday and Sunday. Evaluated in IST, not the server's local zone. */
+export function isWeekend(date: Date = new Date()): boolean {
+  return isWeekendIst(date);
+}
+
+/**
+ * The applicable 24h rate for a given day.
+ *
+ * Weekends use the vehicle's own `weekend_rate_24h` when it is set. When it is not, the
+ * weekday rate stands — several vehicles on the price list genuinely charge the same on
+ * weekends (Ronin 1800/1800, CB200X 1800/1800, Shine 1000/1000), so the old blanket
+ * `baseRate + 50` invented a surcharge the owner never quoted.
+ */
+export function getDynamicRate24h(baseRate: number, date: Date = new Date(), weekendRate?: number | null): number {
+  if (!baseRate || isNaN(baseRate)) return 0;
+  if (!isWeekend(date)) return baseRate;
+  const weekend = weekendRate === null || weekendRate === undefined ? NaN : num(weekendRate);
+  return Number.isFinite(weekend) && weekend > 0 ? weekend : baseRate;
+}
+
+/** Every active pricing rule, for the public site to mirror this file's own matching
+ * logic locally (see web/src/lib/pricing.ts) — the website has no direct DB access, so
+ * this is exposed through the gateway content payload instead. Small table; no date
+ * filtering here, the caller does its own overlap check same as findSeasonalRule. */
+export async function getActivePricingRules(): Promise<PricingRuleRow[]> {
+  const res = await sbSelect<Record<string, unknown>>("pricing_rules", "select=*&active=eq.1&day_type=neq.weekend&order=priority.desc");
+  if (!res.ok) return [];
+  return res.data.map((row) => ({
+    id: Number(row.id),
+    name: String(row.name),
+    vehicle_id: row.vehicle_id === null || row.vehicle_id === undefined ? null : Number(row.vehicle_id),
+    category_id: row.category_id === null || row.category_id === undefined ? null : Number(row.category_id),
+    day_type: String(row.day_type),
+    start_date: String(row.start_date),
+    end_date: String(row.end_date),
+    rate_24h: row.rate_24h === null || row.rate_24h === undefined ? null : num(row.rate_24h),
+    rate_12h: row.rate_12h === null || row.rate_12h === undefined ? null : num(row.rate_12h),
+    deposit: row.deposit === null || row.deposit === undefined ? null : num(row.deposit),
+    included_km: row.included_km === null || row.included_km === undefined ? null : num(row.included_km),
+    extra_km_rate: row.extra_km_rate === null || row.extra_km_rate === undefined ? null : num(row.extra_km_rate),
+    min_days: num(row.min_days, 1),
+    priority: num(row.priority),
+    active: num(row.active, 1),
+  }));
 }
 
 /** A seasonal/festival/long-weekend override that applies to the whole booking period, taking priority over standard weekday/weekend rates. */
-function findSeasonalRule(vehicle: Vehicle, pickup: Date, ret: Date): PricingRuleRow | null {
-  const db = getDb();
-  const pickupDate = pickup.toISOString().slice(0, 10);
-  const returnDate = ret.toISOString().slice(0, 10);
-  const row = db
-    .prepare(
-      `SELECT * FROM pricing_rules
-       WHERE active = 1 AND day_type != 'weekend'
-         AND (vehicle_id = ? OR category_id = ? OR (vehicle_id IS NULL AND category_id IS NULL))
-         AND NOT (end_date < ? OR start_date > ?)
-       ORDER BY priority DESC, (vehicle_id IS NOT NULL) DESC
-       LIMIT 1`
-    )
-    .get(vehicle.id, vehicle.category_id, pickupDate, returnDate) as PricingRuleRow | undefined;
-  return row ?? null;
+async function findSeasonalRule(vehicle: Vehicle, pickup: Date, ret: Date): Promise<PricingRuleRow | null> {
+  const pickupDate = istDateKey(pickup);
+  const returnDate = istDateKey(ret);
+
+  // `NOT (end_date < pickup OR start_date > return)` is the overlap test, rewritten
+  // as two inclusive bounds because PostgREST has no NOT-of-a-group.
+  const scopes = [`vehicle_id.eq.${vehicle.id}`, "and(vehicle_id.is.null,category_id.is.null)"];
+  if (vehicle.category_id !== null && vehicle.category_id !== undefined) {
+    scopes.splice(1, 0, `category_id.eq.${vehicle.category_id}`);
+  }
+
+  const query = [
+    "select=*",
+    "active=eq.1",
+    // Excluded on purpose: this rule's rate applies to EVERY day in the range uniformly
+    // (see the loop below), so a day_type=weekend row would wrongly override weekdays
+    // too. PricingRuleForm no longer offers "weekend" as an option for the same reason —
+    // a genuinely weekend-only rate belongs on the vehicle's own weekend_rate_24h field.
+    "day_type=neq.weekend",
+    `or=${encodeURIComponent(`(${scopes.join(",")})`)}`,
+    `end_date=gte.${pickupDate}`,
+    `start_date=lte.${returnDate}`,
+    "order=priority.desc",
+  ].join("&");
+
+  const res = await sbSelect<Record<string, unknown>>("pricing_rules", query);
+  if (!res.ok) throw new Error(`Could not load pricing rules: ${res.error}`);
+  if (res.data.length === 0) return null;
+
+  // The SQL tiebreak `(vehicle_id IS NOT NULL) DESC` has no PostgREST equivalent;
+  // the candidate set is tiny, so resolve it here instead.
+  const rows = [...res.data].sort((a, b) => {
+    const byPriority = num(b.priority) - num(a.priority);
+    if (byPriority !== 0) return byPriority;
+    return (b.vehicle_id ? 1 : 0) - (a.vehicle_id ? 1 : 0);
+  });
+
+  const row = rows[0];
+  return {
+    id: Number(row.id),
+    name: String(row.name),
+    vehicle_id: row.vehicle_id === null || row.vehicle_id === undefined ? null : Number(row.vehicle_id),
+    category_id: row.category_id === null || row.category_id === undefined ? null : Number(row.category_id),
+    day_type: String(row.day_type),
+    start_date: String(row.start_date),
+    end_date: String(row.end_date),
+    rate_24h: row.rate_24h === null || row.rate_24h === undefined ? null : num(row.rate_24h),
+    rate_12h: row.rate_12h === null || row.rate_12h === undefined ? null : num(row.rate_12h),
+    deposit: row.deposit === null || row.deposit === undefined ? null : num(row.deposit),
+    included_km: row.included_km === null || row.included_km === undefined ? null : num(row.included_km),
+    extra_km_rate: row.extra_km_rate === null || row.extra_km_rate === undefined ? null : num(row.extra_km_rate),
+    min_days: num(row.min_days, 1),
+    priority: num(row.priority),
+    active: num(row.active, 1),
+  };
 }
 
 /**
  * Calculates the price for a self-drive rental. The booking is always a whole number of
- * standard 8AM→8AM rental days (per the business's fixed rental-timing policy). Each day
+ * standard 8AM→8AM rental days (day counting lives in ./rental-clock, in IST). Each day
  * is priced individually as weekday or weekend, then summed — this correctly handles a
  * booking that spans both. A seasonal/festival rule, if active for the period, overrides
  * the whole booking at its own flat day rate instead.
+ *
+ * A late drop (after 08:00) is NOT a flat fee: rental-clock adds one more charged day,
+ * which is then priced here at that day's own weekday/weekend rate.
  */
-export function calculateQuote(vehicle: Vehicle, pickupAt: Date, returnAt: Date, pickupTimeHM?: string, returnTimeHM?: string): Quote {
-  const rentalRules = getSetting<Record<string, unknown>>("rental_rules", {});
-  const gstPct = getSetting<number>("tax_pct", 6);
+export async function calculateQuote(vehicle: Vehicle, pickupAt: Date, returnAt: Date, pickupTimeHM?: string, returnTimeHM?: string): Promise<Quote> {
+  const [rentalRules, gstPct] = await Promise.all([
+    getSetting<Record<string, unknown>>("rental_rules", {}),
+    getSetting<number>("tax_pct", 6),
+  ]);
   const gatewayFeePassThrough = Boolean(rentalRules.gateway_fee_pass_through ?? false);
   const gatewayFeePct = gatewayFeePassThrough ? Number(rentalRules.gateway_fee_pct ?? 2) : 0;
+  // Default 1 = disabled. The owner's price posters impose no weekend minimum stay, so
+  // it only bites when an operator explicitly configures rental_rules.weekend_min_days.
+  // Owner confirmed the 2-day weekend minimum is real business policy, even though it
+  // does not appear on the printed price list. Keep 2 as the default.
   const weekendMinDays = Number(rentalRules.weekend_min_days ?? 2);
   const earlyPickupFee = Number(rentalRules.early_pickup_fee ?? 250);
-  const lateDropFee = Number(rentalRules.late_drop_fee ?? 250);
 
-  const msPerDay = 24 * 60 * 60 * 1000;
-  const days = Math.max(1, Math.round((returnAt.getTime() - pickupAt.getTime()) / msPerDay));
+  // Day counting (08:00→08:00, IST) lives in one place. A late drop returns an extra
+  // charged day here rather than a flat late-drop fee, which is why late_drop_fee is
+  // no longer read.
+  const clock = computeRentalDays({ pickupAt, returnAt, pickupTimeHM, returnTimeHM });
+  const days = clock.days;
 
-  const seasonalRule = findSeasonalRule(vehicle, pickupAt, returnAt);
+  const seasonalRule = await findSeasonalRule(vehicle, pickupAt, returnAt);
   const dayBreakdown: Quote["dayBreakdown"] = [];
   let baseAmount = 0;
 
-  for (let i = 0; i < days; i++) {
-    const day = new Date(pickupAt.getTime() + i * msPerDay);
+  let weekendDaysCount = 0;
+
+  for (const day of clock.dayDates) {
     const weekend = isWeekend(day);
+    if (weekend) weekendDaysCount++;
+    const weekdayRate = num(vehicle.rate_24h);
     const rate = seasonalRule
-      ? Number(seasonalRule.rate_24h ?? vehicle.rate_24h)
+      ? num(seasonalRule.rate_24h, weekdayRate)
       : weekend
-        ? Number(vehicle.weekend_rate_24h ?? vehicle.rate_24h)
-        : Number(vehicle.rate_24h);
-    dayBreakdown.push({ date: day.toISOString().slice(0, 10), dayType: weekend ? "weekend" : "weekday", rate });
+        ? getDynamicRate24h(weekdayRate, day, vehicle.weekend_rate_24h)
+        : weekdayRate;
+    dayBreakdown.push({ date: istDateKey(day), dayType: weekend ? "weekend" : "weekday", rate });
     baseAmount += rate;
   }
 
@@ -103,31 +214,31 @@ export function calculateQuote(vehicle: Vehicle, pickupAt: Date, returnAt: Date,
   const effectiveWeekendMin = seasonalRule?.min_days && seasonalRule.min_days > 1 ? seasonalRule.min_days : weekendMinDays;
   const belowWeekendMinimum = bookingStartsWeekend && days < effectiveWeekendMin;
 
-  const pickupHM = pickupTimeHM ?? `${String(pickupAt.getHours()).padStart(2, "0")}:${String(pickupAt.getMinutes()).padStart(2, "0")}`;
-  const returnHM = returnTimeHM ?? `${String(returnAt.getHours()).padStart(2, "0")}:${String(returnAt.getMinutes()).padStart(2, "0")}`;
-
-  // Early pickup fee: picking up at 7:59 AM or earlier (< 08:00) adds 250 INR
-  const isEarlyPickup = pickupHM < "08:00";
-  const earlyPickupAmount = isEarlyPickup ? earlyPickupFee : 0;
-
-  // Late drop / return fee: returning after 8:00 PM (> 20:00) or pickup after 8:00 PM adds 250 INR
-  const isLateDrop = returnHM > "20:00" || pickupHM > "20:00";
-  const lateDropAmount = isLateDrop ? lateDropFee : 0;
-
-  const timingFeeAmount = earlyPickupAmount + lateDropAmount;
+  // Early pickup is a one-off surcharge, never multiplied by the number of days.
+  const timingFeeAmount = clock.earlyPickup ? earlyPickupFee : 0;
 
   const rawKm = seasonalRule?.included_km ?? vehicle.included_km ?? 100;
   const includedKm = rawKm >= 999 ? 999999 : rawKm * days;
-  const extraKmRate = seasonalRule?.extra_km_rate ?? vehicle.extra_km_rate ?? 8;
-  const deposit = seasonalRule?.deposit ?? vehicle.deposit;
+  const isTwoWheeler = vehicle.category_kind === "bike" || vehicle.category_kind === "scooter";
+  const defaultKmRate = isTwoWheeler ? 4 : 8;
+  const extraKmRate = seasonalRule?.extra_km_rate ?? vehicle.extra_km_rate ?? defaultKmRate;
+  const configuredDeposit = num(seasonalRule?.deposit ?? vehicle.deposit);
+  // Poster rule: ₹1000 two-wheelers, ₹2000 cars/tempo — used when the vehicle row has none.
+  const deposit = configuredDeposit > 0 ? configuredDeposit : isTwoWheeler ? 1000 : 2000;
 
   const taxableAmount = baseAmount + timingFeeAmount;
   const gstAmount = Math.round(taxableAmount * (gstPct / 100));
   const gatewayFeeAmount = Math.round((taxableAmount + gstAmount) * (gatewayFeePct / 100));
-  const totalAmount = taxableAmount + gstAmount + gatewayFeeAmount + deposit;
+
+  // The total rental amount equals payableNow (rental fare + timing fee + GST + gateway fee).
+  // The refundable security deposit is kept separate in `depositAmount` and `depositPayableAtPickup`
+  // and is collected in cash at pickup, never added into totalAmount.
+  const payableNow = taxableAmount + gstAmount + gatewayFeeAmount;
+  const totalAmount = payableNow;
 
   return {
     days,
+    weekendDaysCount,
     dayBreakdown,
     baseAmount,
     offSchedulePickupFee: timingFeeAmount,
@@ -138,36 +249,55 @@ export function calculateQuote(vehicle: Vehicle, pickupAt: Date, returnAt: Date,
     depositAmount: deposit,
     includedKm,
     extraKmRate,
-    afterHours: isLateDrop,
-    offSchedulePickup: isEarlyPickup || isLateDrop,
+    afterHours: clock.earlyPickup,
+    offSchedulePickup: timingFeeAmount > 0,
     weekendMinDays: effectiveWeekendMin,
     belowWeekendMinimum,
     appliedRuleName: seasonalRule?.name ?? null,
+    earlyPickup: clock.earlyPickup,
+    lateDrop: clock.lateDrop,
     totalAmount,
-    payableNow: totalAmount,
+    payableNow,
+    depositPayableAtPickup: deposit,
   };
 }
 
-export function calculateLateFee(scheduledReturn: Date, actualReturn: Date): { minutesLate: number; fee: number; breakdown: string } {
-  const rentalRules = getSetting<Record<string, unknown>>("rental_rules", {});
-  const grace = Number(rentalRules.grace_period_minutes ?? 15);
-  const tier1Fee = Number(rentalRules.late_fee_tier1 ?? 250);
-  const tier1Max = Number(rentalRules.late_fee_tier1_max_minutes ?? 30);
-  const perHour = Number(rentalRules.late_fee_per_hour ?? 150);
-  const fullDayAfterHours = Number(rentalRules.late_fee_full_day_after_hours ?? 6);
+/** Convenience wrapper for callers that hold separate date and time strings. */
+export async function calculateQuoteFromStrings(
+  vehicle: Vehicle,
+  pickupDateStr: string | null | undefined,
+  pickupTimeStr: string | null | undefined,
+  returnDateStr: string | null | undefined,
+  returnTimeStr: string | null | undefined
+): Promise<Quote | null> {
+  const pickup = parseIstInstant(pickupDateStr, pickupTimeStr);
+  const ret = parseIstInstant(returnDateStr, returnTimeStr);
+  if (!pickup || !ret || ret.getTime() <= pickup.getTime()) return null;
+  return calculateQuote(vehicle, pickup, ret, pickupTimeStr || "08:00", returnTimeStr || "08:00");
+}
 
-  const minutesLate = Math.max(0, Math.round((actualReturn.getTime() - scheduledReturn.getTime()) / 60000));
-  if (minutesLate <= grace) return { minutesLate, fee: 0, breakdown: `Within the ${grace}-minute grace period — no late fee.` };
+export function calculateLateFee(
+  scheduledReturn: Date,
+  actualReturn: Date,
+  rate24h: number = 900
+): { minutesLate: number; fee: number; breakdown: string } {
+  const msLate = actualReturn.getTime() - scheduledReturn.getTime();
+  const minutesLate = Math.max(0, Math.ceil(msLate / 60000));
 
-  const lateHours = minutesLate / 60;
-  if (lateHours >= fullDayAfterHours) {
-    return { minutesLate, fee: tier1Fee + perHour * fullDayAfterHours, breakdown: `Late by ${lateHours.toFixed(1)}h — billed as a full extra day.` };
+  if (minutesLate <= 0) {
+    return { minutesLate: 0, fee: 0, breakdown: "Returned on time — no late fee." };
   }
-  if (minutesLate <= tier1Max) {
-    return { minutesLate, fee: tier1Fee, breakdown: `Late by ${minutesLate} min (within ${tier1Max} min) — flat late fee.` };
-  }
-  const hoursLateRounded = Math.ceil(lateHours);
-  return { minutesLate, fee: tier1Fee + perHour * (hoursLateRounded - 1), breakdown: `Late by ${minutesLate} min (~${hoursLateRounded}h) — flat fee + hourly.` };
+
+  // Strict Return Policy: Overdue by even 1 minute = Billed full additional day charge!
+  const extraDays = Math.ceil(minutesLate / (24 * 60));
+  const effectiveDailyRate = getDynamicRate24h(rate24h, actualReturn);
+  const fee = extraDays * effectiveDailyRate;
+
+  return {
+    minutesLate,
+    fee,
+    breakdown: `Overdue by ${minutesLate} min — billed full extra day charge (₹${effectiveDailyRate}/day x ${extraDays} day${extraDays > 1 ? "s" : ""}).`,
+  };
 }
 
 export function calculateExtraKm(includedKm: number, startOdo: number, endOdo: number, extraKmRate: number): { travelled: number; extraKm: number; amount: number } {
@@ -178,8 +308,8 @@ export function calculateExtraKm(includedKm: number, startOdo: number, endOdo: n
 }
 
 /** Cancellation refund slabs, based on how far ahead of pickup the request is made. */
-export function calculateCancellationRefund(pickupAt: Date, requestedAt: Date, paidAmount: number): { pct: number; amount: number; slab: string } {
-  const rentalRules = getSetting<Record<string, unknown>>("rental_rules", {});
+export async function calculateCancellationRefund(pickupAt: Date, requestedAt: Date, paidAmount: number): Promise<{ pct: number; amount: number; slab: string }> {
+  const rentalRules = await getSetting<Record<string, unknown>>("rental_rules", {});
   const hoursBefore = (pickupAt.getTime() - requestedAt.getTime()) / (1000 * 60 * 60);
   const fullRefundHours = Number(rentalRules.cancel_full_refund_hours ?? 24);
   const partialRefundHours = Number(rentalRules.cancel_partial_refund_hours ?? 6);
@@ -194,4 +324,58 @@ export function calculateCancellationRefund(pickupAt: Date, requestedAt: Date, p
     return { pct: partialRefundPct, amount: Math.round(paidAmount * (partialRefundPct / 100)), slab: `${partialRefundHours}–${fullRefundHours} hours before pickup — ${partialRefundPct}% refund.` };
   }
   return { pct: 0, amount: 0, slab: `Less than ${partialRefundHours} hours before pickup — no refund.` };
+}
+
+/**
+ * Authoritative financial calculator for bookings.
+ * Enforces the invariant that refundable security deposit is strictly isolated
+ * from total rental fare and balance due.
+ */
+export function calculateBookingFinancials(booking: {
+  total_amount?: number | string | null;
+  paid_amount?: number | string | null;
+  deposit_amount?: number | string | null;
+  base_amount?: number | string | null;
+  gst_amount?: number | string | null;
+  surcharge_amount?: number | string | null;
+  other_fees_amount?: number | string | null;
+  extra_hours_amount?: number | string | null;
+  extra_km_amount?: number | string | null;
+  late_fee_amount?: number | string | null;
+  damage_amount?: number | string | null;
+  discount_amount?: number | string | null;
+}) {
+  let totalAmount = num(booking.total_amount);
+  const paidAmount = num(booking.paid_amount);
+  const depositAmount = num(booking.deposit_amount);
+  const baseAmount = num(booking.base_amount);
+  const gstAmount = num(booking.gst_amount);
+  const extraCharges =
+    num(booking.surcharge_amount) +
+    num(booking.other_fees_amount) +
+    num(booking.extra_hours_amount) +
+    num(booking.extra_km_amount) +
+    num(booking.late_fee_amount) +
+    num(booking.damage_amount) -
+    num(booking.discount_amount);
+
+  const expectedRentalTotal = baseAmount + gstAmount + extraCharges;
+  // If baseAmount is present and totalAmount was inflated by depositAmount:
+  // e.g. base=2800, gst=168, deposit=1000, total_amount=3968 => clean rental total is 2968
+  if (baseAmount > 0 && depositAmount > 0 && (totalAmount >= expectedRentalTotal + depositAmount || totalAmount === baseAmount + gstAmount + depositAmount)) {
+    totalAmount = expectedRentalTotal;
+  } else if (totalAmount === 0 && expectedRentalTotal > 0) {
+    totalAmount = expectedRentalTotal;
+  }
+
+  const balanceDue = Math.max(0, totalAmount - paidAmount);
+  const isFullyPaid = paidAmount >= totalAmount && totalAmount > 0;
+
+  return {
+    totalAmount,
+    paidAmount,
+    depositAmount,
+    balanceDue,
+    isFullyPaid,
+  };
 }

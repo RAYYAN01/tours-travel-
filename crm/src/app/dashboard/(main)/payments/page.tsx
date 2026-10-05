@@ -1,92 +1,129 @@
 import type { Metadata } from "next";
-import Link from "next/link";
 import { redirect } from "next/navigation";
 import { getCurrentUser } from "@/lib/auth";
-import { getDb } from "@/lib/db";
-import { formatDate, formatINR } from "@/lib/utils";
-import { StatusBadge } from "@/components/ui";
+import { sbSelect, sbUpdate, num } from "@/lib/supabase-rest";
+import { fetchRazorpayPayment } from "@/lib/razorpay";
+import { PaymentsTableWithDrawer } from "@/components/dashboard/PaymentsTableWithDrawer";
+import type { PaymentTransactionData } from "@/components/dashboard/PaymentDetailModal";
 
-export const metadata: Metadata = { title: "Payments", robots: { index: false, follow: false } };
-export const revalidate = 0;
+export const metadata: Metadata = { title: "Payments | Darshh CRM", robots: { index: false, follow: false } };
+export const dynamic = "force-dynamic";
 
 export default async function PaymentsPage() {
   const user = await getCurrentUser();
   if (!user) redirect("/dashboard/login");
-  const db = getDb();
 
-  const rows = db
-    .prepare(
-      `SELECT p.*, b.booking_no, c.name AS customer_name
-       FROM payments p
-       LEFT JOIN bookings b ON b.id = p.booking_id
-       LEFT JOIN customers c ON c.id = p.customer_id
-       ORDER BY p.due_date IS NULL, p.due_date`
-    )
-    .all() as Array<Record<string, unknown>>;
+  const paymentsRes = await sbSelect<Record<string, unknown>>(
+    "payments",
+    "select=*,bookings(booking_no,pickup_at,return_at,customers(name,phone,email),vehicles(name,registration_no)),customers(name,phone,email)&order=created_at.desc,due_date.asc.nullslast"
+  );
+  if (!paymentsRes.ok) throw new Error(`Could not load payments: ${paymentsRes.error}`);
 
-  const totalPending = rows.filter((p) => ["Pending", "Partially paid"].includes(String(p.status))).reduce((s, p) => s + Number(p.amount), 0);
-  const totalPaid = rows.filter((p) => String(p.status) === "Paid").reduce((s, p) => s + Number(p.amount), 0);
+  const rawRows = paymentsRes.data.map((p) => {
+    const booking = p.bookings as
+      | { booking_no?: string; pickup_at?: string; return_at?: string; customers?: { name?: string; phone?: string; email?: string } | null; vehicles?: { name?: string; registration_no?: string } | null }
+      | null;
+    const customer = (p.customers || booking?.customers) as { name?: string; phone?: string; email?: string } | null;
+    return {
+      ...p,
+      booking_no: booking?.booking_no ?? null,
+      pickup_at: booking?.pickup_at ?? null,
+      return_at: booking?.return_at ?? null,
+      vehicle_name: booking?.vehicles?.name ?? null,
+      registration_no: booking?.vehicles?.registration_no ?? null,
+      customer_name: customer?.name ?? null,
+      customer_phone: customer?.phone ?? null,
+      customer_email: customer?.email ?? null,
+    } as Record<string, unknown>;
+  });
+
+  for (const p of rawRows) {
+    const rzpId = p.razorpay_payment_id as string | undefined;
+    if (rzpId && (p.status !== "Paid" || !p.upi_id || !p.bank_ref_no || p.method === "Online")) {
+      try {
+        const rzpRes = await fetchRazorpayPayment(rzpId);
+        if (rzpRes.ok) {
+          const rzp = rzpRes.payment;
+          const liveVpa = rzp.vpa || rzp.upi?.vpa || null;
+          const liveMethod = rzp.method ? (rzp.method.toLowerCase() === "upi" ? "UPI" : rzp.method.toUpperCase()) : null;
+          const liveRrn = rzp.acquirer_data?.rrn || rzp.acquirer_data?.upi_transaction_id || rzp.acquirer_data?.bank_transaction_id || null;
+
+          const patch: Record<string, unknown> = { upi_id: liveVpa, vpa: liveVpa };
+          if (liveRrn) patch.bank_ref_no = liveRrn;
+          if (liveMethod) patch.method = liveMethod;
+
+          if (rzp.status === "captured" && p.status !== "Paid") {
+            patch.status = "Paid";
+            patch.paid_at = rzp.created_at ? new Date(rzp.created_at * 1000).toISOString() : new Date().toISOString();
+            p.status = "Paid";
+            p.paid_at = patch.paid_at;
+            if (p.booking_id) {
+              const { generateInvoiceForBooking } = await import("@/lib/invoices");
+              await generateInvoiceForBooking(Number(p.booking_id)).catch(() => null);
+            }
+          }
+
+          await sbUpdate("payments", `id=eq.${Number(p.id)}`, patch);
+
+          p.upi_id = liveVpa;
+          p.vpa = liveVpa;
+          p.bank_ref_no = liveRrn ?? p.bank_ref_no;
+          if (liveMethod) p.method = liveMethod;
+        }
+      } catch {}
+    }
+  }
+
+  const payments: PaymentTransactionData[] = rawRows.map((p) => {
+    const upi = (p.upi_id as string) ?? (p.vpa as string) ?? null;
+    const method = (p.method as string) ?? null;
+
+    return {
+      id: Number(p.id),
+      payment_no: String(p.payment_no),
+      booking_id: p.booking_id as number | null,
+      booking_no: (p.booking_no as string) ?? null,
+      customer_id: p.customer_id as number | null,
+      customer_name: (p.customer_name as string) ?? null,
+      customer_phone: (p.customer_phone as string) ?? null,
+      customer_email: (p.customer_email as string) ?? null,
+      vehicle_name: (p.vehicle_name as string) ?? null,
+      registration_no: (p.registration_no as string) ?? null,
+      pickup_at: (p.pickup_at as string) ?? null,
+      return_at: (p.return_at as string) ?? null,
+      amount: num(p.amount),
+      amount_paise: num(p.amount_paise),
+      currency: String(p.currency ?? "INR"),
+      kind: String(p.kind ?? "advance"),
+      method: method ?? (p.razorpay_payment_id ? "Online Gateway" : "Cash / Direct"),
+      upi_id: upi,
+      vpa: upi,
+      bank_ref_no: (p.bank_ref_no as string) ?? null,
+      gateway_ref: (p.gateway_ref as string) ?? null,
+      razorpay_order_id: (p.razorpay_order_id as string) ?? null,
+      razorpay_payment_id: (p.razorpay_payment_id as string) ?? null,
+      razorpay_signature: (p.razorpay_signature as string) ?? null,
+      due_date: (p.due_date as string) ?? null,
+      paid_at: (p.paid_at as string) ?? null,
+      status: String(p.status ?? "Pending"),
+      notes: (p.notes as string) ?? null,
+      receipt_no: (p.receipt_no as string) ?? null,
+      created_at: (p.created_at as string) ?? null,
+    };
+  });
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="font-display text-2xl font-semibold text-ink-900">Payments</h1>
-        <p className="mt-1 text-sm text-ink-500">
-          {formatINR(totalPaid)} collected · {formatINR(totalPending)} pending
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-ink-100 pb-4">
+        <div>
+          <h1 className="font-display text-2xl font-semibold text-ink-900">Payments & Transactions</h1>
+          <p className="mt-1 text-sm text-ink-500">
+            Real-time Razorpay gateway transactions, deposits, online order IDs, and manual receipts.
+          </p>
+        </div>
       </div>
 
-      {rows.length === 0 ? (
-        <div className="card p-8 text-center text-sm text-ink-500">No payments yet.</div>
-      ) : (
-        <div className="card overflow-x-auto">
-          <table className="w-full min-w-[820px] text-sm">
-            <thead>
-              <tr className="border-b border-ink-100 text-left text-xs uppercase tracking-wider text-ink-400">
-                <th className="px-4 py-3 font-semibold">Payment</th>
-                <th className="px-4 py-3 font-semibold">Customer</th>
-                <th className="px-4 py-3 font-semibold">Booking</th>
-                <th className="px-4 py-3 font-semibold">Amount</th>
-                <th className="px-4 py-3 font-semibold">Due</th>
-                <th className="px-4 py-3 font-semibold">Status</th>
-                <th className="px-4 py-3 font-semibold">Action</th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((p) => (
-                <tr key={Number(p.id)} className="border-b border-ink-50 hover:bg-ink-50/40">
-                  <td className="px-4 py-3">
-                    <p className="font-semibold text-ink-900">{String(p.payment_no)}</p>
-                    <p className="text-xs text-ink-400">{String(p.notes ?? "")} {p.receipt_no ? `· ${String(p.receipt_no)}` : ""}</p>
-                  </td>
-                  <td className="px-4 py-3 text-ink-700">{String(p.customer_name ?? "—")}</td>
-                  <td className="px-4 py-3">
-                    {p.booking_id ? <Link href={`/dashboard/bookings/${Number(p.booking_id)}`} className="font-medium text-brand-700 hover:underline">{String(p.booking_no)}</Link> : "—"}
-                  </td>
-                  <td className="px-4 py-3 font-semibold text-ink-900">{formatINR(Number(p.amount))}</td>
-                  <td className="px-4 py-3 text-ink-500">{formatDate(String(p.due_date ?? ""))}</td>
-                  <td className="px-4 py-3"><StatusBadge status={String(p.status)} /></td>
-                  <td className="px-4 py-3">
-                    {String(p.status) !== "Paid" ? (
-                      <form
-                        action={async () => {
-                          "use server";
-                          const { markPaymentPaid } = await import("@/lib/actions");
-                          await markPaymentPaid(Number(p.id));
-                        }}
-                      >
-                        <button type="submit" className="btn-primary px-3 py-1.5 text-xs">Mark paid</button>
-                      </form>
-                    ) : (
-                      <span className="text-xs text-ink-400">{formatDate(String(p.paid_at ?? ""))}</span>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
+      <PaymentsTableWithDrawer initialPayments={payments} />
     </div>
   );
 }

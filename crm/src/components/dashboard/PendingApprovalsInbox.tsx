@@ -11,19 +11,31 @@ import {
   revertDocumentDecision,
 } from "@/lib/actions";
 import { formatINR, formatDateTime } from "@/lib/utils";
+import { isPdfDocument } from "@/lib/doc-preview";
+import { calculateBookingFinancials } from "@/lib/pricing";
+import { BookingReviewModal, type BookingReviewData } from "./BookingReviewModal";
 
 type PendingBooking = {
   id: number;
   booking_no: string;
-  customer_name: string | null;
-  customer_phone: string | null;
-  vehicle_name: string | null;
+  customer_id?: number | null;
+  customer_name?: string | null;
+  customer_phone?: string | null;
+  customer_email?: string | null;
+  vehicle_id?: number | null;
+  vehicle_name?: string | null;
+  registration_no?: string | null;
   pickup_at: string;
   return_at: string;
   total_amount: number;
+  paid_amount?: number;
+  base_amount?: number;
+  gst_amount?: number;
+  deposit_amount?: number;
   status: string;
   after_hours: number;
   created_at: string;
+  documents?: any[];
 };
 
 type PendingDoc = {
@@ -74,6 +86,8 @@ export function PendingApprovalsInbox({
   const [actionSuccess, setActionSuccess] = useState("");
   const [fallback, setFallback] = useState<FallbackState | null>(null);
   const [timeLeftSec, setTimeLeftSec] = useState(0);
+  const [reviewBooking, setReviewBooking] = useState<BookingReviewData | null>(null);
+  const [brokenDocThumbIds, setBrokenDocThumbIds] = useState<Set<number>>(new Set());
 
   const totalCount =
     pendingBookings.length +
@@ -351,16 +365,23 @@ export function PendingApprovalsInbox({
                     Customer: <strong>{b.customer_name ?? "—"}</strong> ({b.customer_phone ?? "—"}) • Vehicle: <strong>{b.vehicle_name ?? "—"}</strong>
                   </p>
                   <p className="text-[11px] text-ink-500">
-                    Pickup: {formatDateTime(b.pickup_at)} • Return: {formatDateTime(b.return_at)} • Total: <strong>{formatINR(b.total_amount)}</strong>
+                    Pickup: {formatDateTime(b.pickup_at)} • Return: {formatDateTime(b.return_at)} • Total: <strong>{formatINR(calculateBookingFinancials(b).totalAmount)}</strong>
                   </p>
                 </div>
 
                 <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setReviewBooking(b as any)}
+                    className="btn-secondary px-3 py-1.5 text-xs font-semibold bg-brand-50 text-brand-900 border-brand-200 hover:bg-brand-100"
+                  >
+                    Review Details 🔍
+                  </button>
                   <Link
                     href={`/dashboard/bookings/${b.id}`}
-                    className="btn-secondary px-3 py-1.5 text-xs"
+                    className="btn-secondary px-2.5 py-1.5 text-xs"
                   >
-                    View Details
+                    Full ↗
                   </Link>
                   <button
                     type="button"
@@ -376,7 +397,7 @@ export function PendingApprovalsInbox({
                     onClick={() => handleBookingAction(b.id, true)}
                     className="btn-primary px-3 py-1.5 text-xs bg-emerald-600 hover:bg-emerald-700"
                   >
-                    Approve & Confirm ✓
+                    Approve ✓
                   </button>
                 </div>
               </div>
@@ -397,16 +418,21 @@ export function PendingApprovalsInbox({
                 className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-ink-200 bg-white p-4 shadow-xs"
               >
                 <div className="flex items-center gap-3">
-                  {d.file_path ? (
+                  {!d.file_path || brokenDocThumbIds.has(d.id) ? (
+                    <div className="h-12 w-16 rounded-lg bg-ink-100 flex items-center justify-center text-xs text-ink-400">
+                      {d.file_path ? "📄" : "🪪"}
+                    </div>
+                  ) : isPdfDocument(d.file_path) ? (
+                    <div className="h-12 w-16 rounded-lg bg-ink-100 flex items-center justify-center text-[10px] text-ink-500 border border-ink-200 shrink-0">
+                      PDF
+                    </div>
+                  ) : (
                     <img
                       src={d.file_path}
                       alt={d.kind}
                       className="h-12 w-16 rounded-lg object-cover border border-ink-200 shrink-0"
+                      onError={() => setBrokenDocThumbIds((prev) => new Set(prev).add(d.id))}
                     />
-                  ) : (
-                    <div className="h-12 w-16 rounded-lg bg-ink-100 flex items-center justify-center text-xs text-ink-400">
-                      🪪
-                    </div>
                   )}
                   <div className="min-w-0 space-y-0.5">
                     <p className="font-semibold text-sm text-ink-900 capitalize">
@@ -531,6 +557,13 @@ export function PendingApprovalsInbox({
           )}
         </div>
       )}
+
+      {/* Slide-Over Inspection & Review Drawer for Dashboard */}
+      <BookingReviewModal
+        booking={reviewBooking}
+        isOpen={Boolean(reviewBooking)}
+        onClose={() => setReviewBooking(null)}
+      />
     </div>
   );
 }

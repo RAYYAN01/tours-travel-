@@ -1,8 +1,8 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import Link from "next/link";
-import { getVehicleById, getVehicleCategories, getBranches } from "@/lib/data";
-import { getDb } from "@/lib/db";
+import { getVehicleById, getVehicleCategories, getBranches, getVehicleUnits } from "@/lib/data";
+import { sbSelect, num } from "@/lib/supabase-rest";
 import { formatDateTime } from "@/lib/utils";
 import { StatusBadge } from "@/components/ui";
 import { VehicleForm } from "@/components/dashboard/VehicleForm";
@@ -13,15 +13,41 @@ export const revalidate = 0;
 
 export default async function VehicleAdminDetailPage({ params }: { params: Promise<{ id: string }> }) {
   const { id: paramId } = await params;
-  const vehicle = getVehicleById(Number(paramId));
+  type PricingRule = { id: number; name: string; day_type: string; start_date: string; end_date: string; rate_24h: number | null; deposit: number | null; priority: number };
+
+  const vehicle = await getVehicleById(paramId);
   if (!vehicle) notFound();
-  const categories = getVehicleCategories(false);
-  const branches = getBranches(false);
-  const db = getDb();
-  const rules = (db.prepare("SELECT * FROM pricing_rules WHERE vehicle_id = ? ORDER BY priority DESC").all(vehicle.id) as Array<Record<string, unknown>>).map((r) => ({ ...r })) as unknown as Array<{ id: number; name: string; day_type: string; start_date: string; end_date: string; rate_24h: number | null; deposit: number | null; priority: number }>;
-  const bookings = db
-    .prepare("SELECT b.*, c.name AS customer_name FROM bookings b LEFT JOIN customers c ON c.id = b.customer_id WHERE b.vehicle_id = ? ORDER BY b.pickup_at DESC LIMIT 10")
-    .all(vehicle.id) as Array<Record<string, unknown>>;
+
+  const [categories, branches, rulesResult, bookingsResult, units] = await Promise.all([
+    getVehicleCategories(false),
+    getBranches(false),
+    sbSelect<Record<string, unknown>>("pricing_rules", `select=*&vehicle_id=eq.${vehicle.id}&order=priority.desc`),
+    sbSelect<Record<string, unknown>>(
+      "bookings",
+      `select=*,customers(name)&vehicle_id=eq.${vehicle.id}&order=pickup_at.desc&limit=10`
+    ),
+    getVehicleUnits(vehicle.id),
+  ]);
+
+  if (!rulesResult.ok) throw new Error(`Could not load pricing rules: ${rulesResult.error}`);
+  if (!bookingsResult.ok) throw new Error(`Could not load bookings: ${bookingsResult.error}`);
+
+  // NUMERIC arrives as a string over PostgREST; the rule form does arithmetic on these.
+  const rules: PricingRule[] = rulesResult.data.map((r: Record<string, unknown>) => ({
+    id: Number(r.id),
+    name: String(r.name),
+    day_type: String(r.day_type),
+    start_date: String(r.start_date),
+    end_date: String(r.end_date),
+    rate_24h: r.rate_24h === null || r.rate_24h === undefined ? null : num(r.rate_24h),
+    deposit: r.deposit === null || r.deposit === undefined ? null : num(r.deposit),
+    priority: num(r.priority),
+  }));
+
+  const bookings = bookingsResult.data.map((b: Record<string, unknown>): Record<string, unknown> => ({
+    ...b,
+    customer_name: (b.customers as { name?: string } | null)?.name ?? null,
+  }));
 
   return (
     <div className="space-y-6">
@@ -36,7 +62,7 @@ export default async function VehicleAdminDetailPage({ params }: { params: Promi
       <div className="grid gap-6 lg:grid-cols-3">
         <div className="card p-5 lg:col-span-2">
           <h2 className="font-display text-lg font-semibold text-ink-900">Edit vehicle</h2>
-          <div className="mt-4"><VehicleForm categories={categories} branches={branches} vehicle={vehicle} /></div>
+          <div className="mt-4"><VehicleForm categories={categories} branches={branches} vehicle={vehicle} initialUnits={units} /></div>
         </div>
         <div className="space-y-6">
           <div className="card p-5">

@@ -5,14 +5,19 @@ import { getGallery, getVehicles, getVehicleCategories, getTestimonials } from "
 import { OurStories } from "@/components/OurStories";
 import { BookingBar } from "@/components/BookingBar";
 import { Stars } from "@/components/ui";
+import { breadcrumbJsonLd, jsonLdGraph } from "@/lib/seo";
 
 export const metadata: Metadata = {
   title: "Gallery & Stories — Rides We've Delivered",
   description: "Explore real road trips, coffee estate escapes, mountain trails, and photo memories from Darshh Holiday rentals.",
+  alternates: { canonical: "/gallery" },
 };
 
 const HERO_IMG = "/hero-poster.jpg";
-const HERO_VIDEO = "/gallery.mp4";
+const HERO_VIDEO =
+  process.env.NEXT_PUBLIC_BLOB_GALLERY_VIDEO ||
+  "https://obbnjsertzjfu0v6.public.blob.vercel-storage.com/videos/gallery.mp4";
+
 const FALLBACK =
   "https://images.unsplash.com/photo-1533473359331-0135ef1b58bf?auto=format&fit=crop&w=1200&q=80";
 
@@ -34,6 +39,12 @@ export default async function GalleryPage() {
 
   return (
     <div className="bg-white text-ink-900">
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{
+          __html: JSON.stringify(jsonLdGraph(breadcrumbJsonLd([{ name: "Gallery", path: "/gallery" }]))),
+        }}
+      />
       {/* 1. Full Screen Hero Section with Vivid Background Video */}
       <section className="relative flex min-h-screen flex-col justify-center overflow-hidden bg-ink-950 -mt-20 sm:-mt-24 pt-20 sm:pt-24 text-white">
         <Image src={HERO_IMG} alt="" aria-hidden fill priority className="object-cover" sizes="100vw" />
@@ -76,13 +87,6 @@ export default async function GalleryPage() {
         </div>
       </section>
 
-      {/* 2. Search & Booking Bar Section (Positioned Below Video) */}
-      <section className="relative z-30 -mt-10 sm:-mt-14 mb-8">
-        <div className="container-x">
-          <BookingBar categories={categories} />
-        </div>
-      </section>
-
       {/* 2. Our Stories & About Us Section (Light Theme) */}
       <OurStories variant="light" />
 
@@ -101,7 +105,7 @@ export default async function GalleryPage() {
                   href={`/vehicles/${v.slug}`}
                   className="group relative mx-2.5 h-48 w-64 shrink-0 overflow-hidden rounded-2xl border border-ink-200/80 bg-white shadow-sm transition hover:border-brand-500/50 hover:shadow-md"
                 >
-                  <Image src={v.primary_photo as string} alt={v.name} fill loading="lazy" className="object-contain p-4 transition-transform duration-500 group-hover:scale-105" sizes="256px" />
+                  <Image src={v.primary_photo as string} alt={`${v.name} self-drive rental in Sakleshpura & Hassan`} fill loading="lazy" className="object-contain p-4 transition-transform duration-500 group-hover:scale-105" sizes="256px" />
                   <span className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-ink-950/85 to-transparent px-3 pb-2 pt-6 text-sm font-semibold text-white opacity-0 transition group-hover:opacity-100">
                     {v.name}
                   </span>
@@ -115,7 +119,7 @@ export default async function GalleryPage() {
                   href={`/vehicles/${v.slug}`}
                   className="group relative mx-2.5 h-48 w-64 shrink-0 overflow-hidden rounded-2xl border border-ink-200/80 bg-white shadow-sm transition hover:border-brand-500/50 hover:shadow-md"
                 >
-                  <Image src={v.primary_photo as string} alt={v.name} fill loading="lazy" className="object-contain p-4 transition-transform duration-500 group-hover:scale-105" sizes="256px" />
+                  <Image src={v.primary_photo as string} alt={`${v.name} self-drive rental in Sakleshpura & Hassan`} fill loading="lazy" className="object-contain p-4 transition-transform duration-500 group-hover:scale-105" sizes="256px" />
                   <span className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-ink-950/85 to-transparent px-3 pb-2 pt-6 text-sm font-semibold text-white opacity-0 transition group-hover:opacity-100">
                     {v.name}
                   </span>

@@ -1,13 +1,15 @@
 "use client";
 
-import { useState, useTransition } from "react";
+import { useState, useEffect, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import {
   createManualEnquiry, changeEnquiryStage, assignEnquiry, addEnquiryNote,
   updateBookingStatus, assignBookingManager, approveAfterHours, addManualAdjustment,
   recordInspection, addDamageReport, addPayment, markPaymentPaid,
-  decideRefund, completeRefund, updateProblemTicket,
+  decideRefund, completeRefund, updateProblemTicket, changeBookingAtPickup, raiseRefund,
 } from "@/lib/actions";
+import { compressImageFile } from "@/lib/image-compression";
+import { VehicleCameraScanner, type CapturedPhoto } from "./VehicleCameraScanner";
 
 function useAction() {
   const router = useRouter();
@@ -185,37 +187,84 @@ export function InspectionForm({ bookingId, kind }: { bookingId: number; kind: "
   const [odometer, setOdometer] = useState("");
   const [fuelLevel, setFuelLevel] = useState("Full");
   const [notes, setNotes] = useState("");
-  const [photos, setPhotos] = useState<Record<string, string>>({});
-  const [uploading, setUploading] = useState<string | null>(null);
+  const [capturedPhotos, setCapturedPhotos] = useState<Record<string, CapturedPhoto>>({});
+  const [geo, setGeo] = useState<{ lat: number; lng: number; accuracyM: number } | null>(null);
+  const [geoStatus, setGeoStatus] = useState<"idle" | "locating" | "ok" | "denied" | "unavailable">("idle");
 
-  async function upload(side: string, file: File) {
-    setUploading(side);
-    const fd = new FormData();
-    fd.append("file", file);
-    const res = await fetch("/api/upload", { method: "POST", body: fd }).then((r) => r.json()).catch(() => null);
-    setUploading(null);
-    if (res?.path) setPhotos((p) => ({ ...p, [side]: res.path }));
-  }
+  // Best-effort location stamp for the inspection. Never blocks the form: a denied
+  // or unavailable reading just leaves geo null and the inspection proceeds exactly
+  // as it did before this feature existed.
+  useEffect(() => {
+    if (!("geolocation" in navigator)) {
+      setGeoStatus("unavailable");
+      return;
+    }
+    setGeoStatus("locating");
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setGeo({ lat: pos.coords.latitude, lng: pos.coords.longitude, accuracyM: pos.coords.accuracy });
+        setGeoStatus("ok");
+      },
+      () => setGeoStatus("denied"),
+      { enableHighAccuracy: true, timeout: 10_000, maximumAge: 60_000 }
+    );
+  }, []);
+
+  const handlePhotoCaptured = (photo: CapturedPhoto) => {
+    setCapturedPhotos((prev) => ({ ...prev, [photo.side]: photo }));
+  };
+
+  const handleRemovePhoto = (side: string) => {
+    setCapturedPhotos((prev) => {
+      const next = { ...prev };
+      delete next[side];
+      return next;
+    });
+  };
 
   function submit(e: React.FormEvent) {
     e.preventDefault();
+    const mandatoryKeys = ["front", "rear", "left", "right", "odometer"];
+    const missingKeys = mandatoryKeys.filter((k) => !capturedPhotos[k]?.url);
+
+    if (missingKeys.length > 0) {
+      if (!confirm(`Missing scans for: ${missingKeys.join(", ").toUpperCase()}. Are you sure you want to proceed without all vehicle inspection photos & odometer reading?`)) {
+        return;
+      }
+    }
+
     run(async () => {
+      const photoPayload = Object.values(capturedPhotos).map((p) => ({
+        side: p.side,
+        url: p.url,
+        notes: p.notes,
+      }));
+
       const res = await recordInspection({
-        bookingId, kind,
+        bookingId,
+        kind,
         odometer: odometer ? Number(odometer) : undefined,
-        fuelLevel, notes: notes || undefined,
-        photos: Object.entries(photos).map(([side, url]) => ({ side, url })),
+        fuelLevel,
+        notes: notes || undefined,
+        photos: photoPayload,
+        geo,
       });
       return res;
     });
   }
 
   return (
-    <form onSubmit={submit} className="space-y-3">
+    <form onSubmit={submit} className="space-y-4">
+      <p className="text-xs text-ink-400">
+        {geoStatus === "locating" && "Locating…"}
+        {geoStatus === "ok" && geo && `Location captured (±${Math.round(geo.accuracyM)}m)`}
+        {geoStatus === "denied" && "Location permission denied — inspection will proceed without it."}
+        {geoStatus === "unavailable" && "Location not available on this device — inspection will proceed without it."}
+      </p>
       <div className="grid gap-3 sm:grid-cols-2">
         <div>
           <label className="label">Odometer reading (km)</label>
-          <input className="input" type="number" min={0} value={odometer} onChange={(e) => setOdometer(e.target.value)} />
+          <input className="input" type="number" min={0} value={odometer} onChange={(e) => setOdometer(e.target.value)} placeholder="e.g. 24500" />
         </div>
         <div>
           <label className="label">Fuel level</label>
@@ -224,24 +273,24 @@ export function InspectionForm({ bookingId, kind }: { bookingId: number; kind: "
           </select>
         </div>
       </div>
+
       <div>
-        <label className="label">Notes</label>
-        <textarea className="input min-h-14" value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Existing scratches, condition remarks…" />
+        <label className="label">Inspection notes</label>
+        <textarea className="input min-h-14" value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Existing scratches, clean interior, tire condition, etc." />
       </div>
-      <div>
-        <p className="label mb-2">Four-side + odometer + fuel photos</p>
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-          {PHOTO_SIDES.map((side) => (
-            <label key={side} className="flex cursor-pointer flex-col items-center justify-center gap-1 rounded-xl border border-dashed border-ink-200 bg-ink-50 p-3 text-center text-xs capitalize text-ink-500 hover:border-brand-500">
-              {photos[side] ? <span className="font-semibold text-emerald-700">✓ {side}</span> : <span>{uploading === side ? "Uploading…" : side}</span>}
-              <input type="file" accept="image/*" className="hidden" onChange={(e) => e.target.files?.[0] && upload(side, e.target.files[0])} />
-            </label>
-          ))}
-        </div>
+
+      {/* Live Camera Scanner & Geotagged Photo Capture */}
+      <div className="rounded-xl border border-ink-200 bg-white p-3 shadow-sm">
+        <VehicleCameraScanner
+          capturedPhotos={capturedPhotos}
+          onPhotoCaptured={handlePhotoCaptured}
+          onRemovePhoto={handleRemovePhoto}
+        />
       </div>
+
       {error && <p className="field-error">{error}</p>}
-      <button type="submit" disabled={pending} className="btn-primary px-4 py-2 text-xs">
-        {pending ? "Saving…" : kind === "handover" ? "Record handover" : "Record return & calculate charges"}
+      <button type="submit" disabled={pending} className="btn-primary w-full py-2.5 text-xs font-semibold shadow">
+        {pending ? "Saving Inspection Record..." : kind === "handover" ? "✓ Record Handover Inspection" : "✓ Record Return Inspection & Calculate Charges"}
       </button>
     </form>
   );
@@ -275,6 +324,142 @@ export function ManualAdjustmentForm({ bookingId }: { bookingId: number }) {
   );
 }
 
+/** Vehicle swap / date change / detail correction at the counter, before handover.
+ * Blank vehicle/date fields mean "keep current" — only what the customer actually
+ * wants changed needs to be touched. */
+export function ChangeBookingForm({
+  bookingId,
+  vehicles,
+}: {
+  bookingId: number;
+  vehicles: Array<{ id: number; name: string }>;
+}) {
+  const router = useRouter();
+  const [open, setOpen] = useState(false);
+  const [pending, startTransition] = useTransition();
+  const [error, setError] = useState("");
+  const [result, setResult] = useState<{ previousTotal: number; newTotal: number; difference: number } | null>(null);
+
+  const [vehicleId, setVehicleId] = useState("");
+  const [pickupAt, setPickupAt] = useState("");
+  const [returnAt, setReturnAt] = useState("");
+  const [name, setName] = useState("");
+  const [phone, setPhone] = useState("");
+  const [reason, setReason] = useState("");
+  // Optional on top of the automatic re-price above — e.g. a negotiated price match
+  // or a goodwill discount for the inconvenience of a reassignment. Recorded as its
+  // own manual adjustment (positive collects more, negative refunds), same as the
+  // Pricing breakdown card's adjustment tool.
+  const [priceOverride, setPriceOverride] = useState("");
+
+  function submit(e: React.FormEvent, reassignUnit = false) {
+    e.preventDefault();
+    setError("");
+    setResult(null);
+    startTransition(async () => {
+      const res = await changeBookingAtPickup({
+        bookingId,
+        vehicleId: vehicleId ? Number(vehicleId) : undefined,
+        pickupAt: pickupAt || undefined,
+        returnAt: returnAt || undefined,
+        customer: (name || phone) ? { name: name || undefined, phone: phone || undefined } : undefined,
+        reason: reason.trim() || undefined,
+        reassignUnit,
+      });
+      if (!res.ok) { setError(res.error); return; }
+      if (res.changed) setResult({ previousTotal: res.previousTotal, newTotal: res.newTotal, difference: res.difference });
+
+      if (priceOverride.trim()) {
+        const adj = await addManualAdjustment({
+          bookingId,
+          type: "price_override",
+          amount: Number(priceOverride),
+          reason: reason.trim() || "Price adjustment on vehicle/date change",
+        });
+        if (!adj.ok) { setError(adj.error); return; }
+        setPriceOverride("");
+      }
+
+      router.refresh();
+    });
+  }
+
+  if (!open) {
+    return (
+      <button type="button" onClick={() => setOpen(true)} className="btn-secondary px-4 py-2 text-xs">
+        Change vehicle / dates / details
+      </button>
+    );
+  }
+
+  return (
+    <form onSubmit={submit} className="space-y-2 rounded-lg border border-ink-200 p-3">
+      <div className="grid gap-2 sm:grid-cols-3">
+        <select className="input" value={vehicleId} onChange={(e) => setVehicleId(e.target.value)}>
+          <option value="">Keep current vehicle</option>
+          {vehicles.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
+        </select>
+        <div className="flex gap-1.5">
+          <input className="input" type="datetime-local" placeholder="New pickup" value={pickupAt} onChange={(e) => setPickupAt(e.target.value)} />
+          <button
+            type="button"
+            title="Set pickup to right now — for a customer taking the vehicle immediately"
+            onClick={() => {
+              const now = new Date();
+              now.setMinutes(now.getMinutes() - now.getTimezoneOffset());
+              setPickupAt(now.toISOString().slice(0, 16));
+            }}
+            className="shrink-0 rounded-lg border border-ink-300 bg-ink-50 px-2.5 text-xs font-semibold text-ink-700 hover:bg-ink-100"
+          >
+            Now
+          </button>
+        </div>
+        <input className="input" type="datetime-local" placeholder="New return" value={returnAt} onChange={(e) => setReturnAt(e.target.value)} />
+      </div>
+      <div className="grid gap-2 sm:grid-cols-3">
+        <input className="input" placeholder="Correct name (optional)" value={name} onChange={(e) => setName(e.target.value)} />
+        <input className="input" placeholder="Correct phone (optional)" value={phone} onChange={(e) => setPhone(e.target.value)} />
+        <input className="input" placeholder="Reason" value={reason} onChange={(e) => setReason(e.target.value)} />
+      </div>
+      <div>
+        <input
+          className="input"
+          type="number"
+          placeholder="Price difference override (₹, optional — negative to refund)"
+          value={priceOverride}
+          onChange={(e) => setPriceOverride(e.target.value)}
+        />
+      </div>
+      {error && <p className="field-error">{error}</p>}
+      {result && (
+        <p className="text-xs font-medium text-ink-700">
+          New total ₹{result.newTotal.toLocaleString("en-IN")} (was ₹{result.previousTotal.toLocaleString("en-IN")}) —{" "}
+          {result.difference > 0 ? `collect ₹${result.difference.toLocaleString("en-IN")} more` :
+            result.difference < 0 ? `refund ₹${Math.abs(result.difference).toLocaleString("en-IN")}` :
+            "no change to the total"}.
+        </p>
+      )}
+      <div className="flex flex-wrap gap-2">
+        <button type="submit" disabled={pending} className="btn-secondary px-4 py-2 text-xs">
+          {pending ? "Checking availability…" : "Apply change"}
+        </button>
+        <button
+          type="button"
+          disabled={pending}
+          onClick={(e) => submit(e as unknown as React.FormEvent, true)}
+          title="The assigned unit is unavailable (stuck out, needs maintenance) — claim a different unit of the SAME vehicle for these dates."
+          className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-2 text-xs font-semibold text-amber-800 hover:bg-amber-100 disabled:opacity-50"
+        >
+          {pending ? "Checking…" : "Reassign to a different unit"}
+        </button>
+        <button type="button" onClick={() => setOpen(false)} className="px-4 py-2 text-xs text-ink-500 hover:text-ink-900">
+          Cancel
+        </button>
+      </div>
+    </form>
+  );
+}
+
 export function DamageReportForm({ bookingId }: { bookingId: number }) {
   const [description, setDescription] = useState("");
   const [amount, setAmount] = useState("");
@@ -300,23 +485,45 @@ export function DamageReportForm({ bookingId }: { bookingId: number }) {
 }
 
 export function PaymentForm({ bookingId }: { bookingId: number }) {
-  const [form, setForm] = useState({ amount: "", kind: "advance", method: "UPI", dueDate: "", notes: "" });
+  const [form, setForm] = useState<{
+    amount: string;
+    kind: string;
+    method: string;
+    dueDate: string;
+    notes: string;
+    status: "Paid" | "Pending";
+  }>({ amount: "", kind: "advance", method: "UPI", dueDate: "", notes: "", status: "Paid" });
   const { pending, error, run } = useAction();
   function submit(e: React.FormEvent) {
     e.preventDefault();
     const amount = Number(form.amount);
     if (!amount || amount <= 0) return;
     run(async () => {
-      await addPayment({ bookingId, amount, kind: form.kind, method: form.method, dueDate: form.dueDate || undefined, notes: form.notes || undefined });
+      await addPayment({
+        bookingId,
+        amount,
+        kind: form.kind,
+        method: form.method,
+        dueDate: form.dueDate || undefined,
+        notes: form.notes || undefined,
+        status: form.status,
+      });
       setForm({ ...form, amount: "", notes: "" });
     });
   }
   return (
     <form onSubmit={submit} className="space-y-3">
-      <div className="grid gap-3 sm:grid-cols-4">
+      <div className="grid gap-3 sm:grid-cols-5">
         <div>
           <label className="label">Amount *</label>
           <input className="input" type="number" min={1} value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} />
+        </div>
+        <div>
+          <label className="label">Status</label>
+          <select className="input" value={form.status} onChange={(e) => setForm({ ...form, status: e.target.value as "Paid" | "Pending" })}>
+            <option value="Paid">Paid (Collected)</option>
+            <option value="Pending">Pending (Due)</option>
+          </select>
         </div>
         <div>
           <label className="label">Kind</label>
@@ -350,21 +557,104 @@ export function MarkPaidButton({ id }: { id: number }) {
   );
 }
 
-export function RefundDecisionForm({ id, requested }: { id: number; requested: number }) {
-  const [amount, setAmount] = useState(String(requested));
+/** Staff-side counterpart to the customer's own self-service refund request — for a
+ * phone/WhatsApp complaint or walk-in where the customer can't or won't use the portal.
+ * Lands as "Requested" and goes through the same manager-decide / finance-complete
+ * pipeline as any customer-raised refund (see /dashboard/refunds). */
+export function RaiseRefundForm({ bookingId, paidAmount }: { bookingId: number; paidAmount: number }) {
+  const [open, setOpen] = useState(false);
+  const [amount, setAmount] = useState(String(paidAmount));
+  const [reason, setReason] = useState("");
+  const { pending, error, run, setError } = useAction();
+  const [refundNo, setRefundNo] = useState("");
+
+  function submit(e: React.FormEvent) {
+    e.preventDefault();
+    // These used to fail silently (a bare `return`) — from the outside that looked
+    // exactly like "submitting doesn't work", with no clue why.
+    if (!reason.trim()) { setError("A reason is required."); return; }
+    const value = Number(amount);
+    if (!amount || !(value > 0)) { setError("Enter a refund amount greater than zero."); return; }
+    if (value > paidAmount) {
+      setError(`Refund amount can't exceed what was actually paid (₹${paidAmount.toLocaleString("en-IN")}).`);
+      return;
+    }
+    run(async () => {
+      const res = await raiseRefund({ bookingId, reason: reason.trim(), amount: value });
+      if (res.ok) {
+        setRefundNo(res.refundNo);
+        setReason("");
+        setOpen(false);
+      }
+      return res;
+    });
+  }
+
+  if (!open) {
+    return (
+      <div>
+        <button type="button" onClick={() => setOpen(true)} className="btn-secondary px-4 py-2 text-xs">
+          Raise Refund
+        </button>
+        {refundNo && (
+          <p className="mt-2 text-xs font-medium text-emerald-700">
+            ✓ {refundNo} raised — a manager needs to approve it on the Refunds page before it can be paid out.
+          </p>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <form onSubmit={submit} className="space-y-2 rounded-lg border border-ink-200 p-3">
+      <div className="grid gap-2 sm:grid-cols-2">
+        <input
+          className="input"
+          type="number"
+          max={paidAmount}
+          placeholder={`Refund amount (max ₹${paidAmount.toLocaleString("en-IN")})`}
+          value={amount}
+          onChange={(e) => setAmount(e.target.value)}
+        />
+        <input className="input" placeholder="Reason (required)" value={reason} onChange={(e) => setReason(e.target.value)} />
+      </div>
+      {error && <p className="field-error">{error}</p>}
+      <div className="flex flex-wrap gap-2">
+        <button type="submit" disabled={pending} className="btn-primary px-4 py-2 text-xs">
+          {pending ? "Raising…" : "Submit refund request"}
+        </button>
+        <button type="button" onClick={() => setOpen(false)} className="px-4 py-2 text-xs text-ink-500 hover:text-ink-900">
+          Cancel
+        </button>
+      </div>
+    </form>
+  );
+}
+
+export function RefundDecisionForm({ id, requested, maxAmount }: { id: number; requested: number; maxAmount: number }) {
+  const [amount, setAmount] = useState(String(Math.min(requested, maxAmount)));
   const [notes, setNotes] = useState("");
-  const { pending, error, run } = useAction();
+  const { pending, error, run, setError } = useAction();
+
+  function decide(decision: "Approved" | "Partially approved" | "Rejected", value: number) {
+    if (decision !== "Rejected" && value > maxAmount) {
+      setError(`Approved amount can't exceed what was actually paid (₹${maxAmount.toLocaleString("en-IN")}).`);
+      return;
+    }
+    run(() => decideRefund(id, decision, value, notes || undefined));
+  }
+
   return (
     <div className="space-y-2">
       <div className="grid gap-2 sm:grid-cols-2">
-        <input className="input" type="number" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="Approved amount" />
+        <input className="input" type="number" max={maxAmount} value={amount} onChange={(e) => setAmount(e.target.value)} placeholder={`Approved amount (max ₹${maxAmount.toLocaleString("en-IN")})`} />
         <input className="input" value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Admin notes" />
       </div>
       {error && <p className="field-error">{error}</p>}
       <div className="flex gap-2">
-        <button type="button" disabled={pending} onClick={() => run(() => decideRefund(id, "Approved", Number(amount), notes || undefined))} className="btn-primary px-4 py-2 text-xs">Approve</button>
-        <button type="button" disabled={pending} onClick={() => run(() => decideRefund(id, "Partially approved", Number(amount), notes || undefined))} className="btn-secondary px-4 py-2 text-xs">Partial approve</button>
-        <button type="button" disabled={pending} onClick={() => run(() => decideRefund(id, "Rejected", 0, notes || undefined))} className="btn-secondary px-4 py-2 text-xs">Reject</button>
+        <button type="button" disabled={pending} onClick={() => decide("Approved", Number(amount))} className="btn-primary px-4 py-2 text-xs">Approve</button>
+        <button type="button" disabled={pending} onClick={() => decide("Partially approved", Number(amount))} className="btn-secondary px-4 py-2 text-xs">Partial approve</button>
+        <button type="button" disabled={pending} onClick={() => decide("Rejected", 0)} className="btn-secondary px-4 py-2 text-xs">Reject</button>
       </div>
     </div>
   );
@@ -373,10 +663,12 @@ export function RefundDecisionForm({ id, requested }: { id: number; requested: n
 export function CompleteRefundForm({ id }: { id: number }) {
   const [method, setMethod] = useState("UPI");
   const [ref, setRef] = useState("");
-  const { pending, error, run } = useAction();
+  const { pending, error, run, setError } = useAction();
   function submit(e: React.FormEvent) {
     e.preventDefault();
-    if (!ref.trim()) return;
+    // Same silent-return bug as the two refund forms above — a blank reference used
+    // to just do nothing, with no indication why.
+    if (!ref.trim()) { setError("A transaction reference is required."); return; }
     run(() => completeRefund(id, method, ref.trim()));
   }
   return (
